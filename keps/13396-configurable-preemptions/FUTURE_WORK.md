@@ -9,6 +9,7 @@
 - [Isolated Preemption Passes (<code>spec.passes</code>) and Non-Borrowing Reclaim](#isolated-preemption-passes-specpasses-and-non-borrowing-reclaim)
   - [Proposed API for Isolated Passes](#proposed-api-for-isolated-passes)
 - [Hierarchical Subtree Reclaim (<code>BorrowingFromPreemptorSubtree</code>)](#hierarchical-subtree-reclaim-borrowingfrompreemptorsubtree)
+- [Queue-Order Time Constraint (<code>timeConstraints.sinceQueueOrder</code>)](#queue-order-time-constraint-timeconstraintssincequeueorder)
 - [Post-Backfill Fair Sharing Re-Verification](#post-backfill-fair-sharing-re-verification)
 - [Minimum Trigger Duration (MinTriggerRequiredDuration)](#minimum-trigger-duration-mintriggerrequiredduration)
   - [Proposed API for Minimum Trigger Duration](#proposed-api-for-minimum-trigger-duration)
@@ -284,6 +285,26 @@ const (
 ```
 
 Like `Borrowing`, eligibility for `BorrowingFromPreemptorSubtree` is refreshed dynamically per pick via DACG (parking candidates that can re-qualify if an eviction within the preemptor's subtree reduces the subtree's usage below nominal).
+
+## Queue-Order Time Constraint (`timeConstraints.sinceQueueOrder`)
+
+In v0.21 ([#17559](https://github.com/kubernetes-sigs/kueue/pull/17559)), `PreemptionConfigTimeConstraints` introduced `execution` and `sinceCreation` (`*PreemptionConfigDurationConstraint`). To express `withinClusterQueue: LowerOrNewerEqualPriority` parity—which compares candidates' queue-order timestamps (`GetQueueOrderTimestamp`, accounting for PodsReady-timeout and AdmissionCheck requeues) rather than `metadata.creationTimestamp`—`PreemptionConfigTimeConstraints` can be extended with `sinceQueueOrder`:
+
+```go
+type PreemptionConfigTimeConstraints struct {
+  Execution       *PreemptionConfigDurationConstraint `json:"execution,omitempty"`
+  SinceCreation   *PreemptionConfigDurationConstraint `json:"sinceCreation,omitempty"`
+
+  // sinceQueueOrder defines requirements based on the elapsed duration measured from the
+  // workload's queue-order timestamp (GetQueueOrderTimestamp) until preemption evaluation.
+  // For example, comparison: LessThan selects candidates that entered the queue more recently
+  // than the preemptor (matching LowerOrNewerEqualPriority when combined with
+  // priority: {mode: Boosted, comparison: LessThanOrEqual}).
+  //
+  // +optional
+  SinceQueueOrder *PreemptionConfigDurationConstraint `json:"sinceQueueOrder,omitempty"`
+}
+```
 
 ## Post-Backfill Fair Sharing Re-Verification
 
