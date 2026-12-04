@@ -67,6 +67,12 @@ type Snapshot struct {
 	// capacity, fixed once the snapshot is built.
 	hostnameLeafTASFlavors map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
 
+	// nodesSnapshot is the snapshot of the node cache taken when this Snapshot
+	// was built. The native node evaluator, the scheduler simulator, the DRA
+	// checker and the TAS flavor snapshots all read nodes from it, so that they
+	// see the same set of nodes. It is nil when TAS is disabled.
+	nodesSnapshot *nodesSnapshot
+
 	// candidateOrderCache memoizes per-CQ preemption candidate ordering per snapshot.
 	candidateOrderCache *CandidateOrderCache
 
@@ -322,12 +328,39 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 		InactiveClusterQueueSets: sets.New[kueue.ClusterQueueReference](),
 	}
 
-	if features.Enabled(features.TopologyAwareScheduling) {
+	tasEnabled := features.Enabled(features.TopologyAwareScheduling)
+	if tasEnabled {
+		snap.nodesSnapshot = c.tasCache.nodesCache.snapshot()
 		if err := c.setupTAS(ctx, &snap); err != nil {
 			return nil, err
 		}
 	}
 
+	c.snapshotCohorts(&snap)
+
+	log := ctrl.LoggerFrom(ctx)
+	clusterQueues := c.hm.ClusterQueues()
+	recordInactiveClusterQueues(log, &snap, clusterQueues)
+
+	var tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot
+	if tasEnabled {
+		var err error
+		tasSnapshots, err = c.snapshotTASFlavors(ctx, log, &snap)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := c.snapshotActiveClusterQueues(ctx, &snap, clusterQueues, opts.afsUsageLedger, tasSnapshots); err != nil {
+		return nil, err
+	}
+
+	// Shallow copy is enough
+	maps.Copy(snap.ResourceFlavors, c.resourceFlavors)
+	return &snap, nil
+}
+
+func (c *Cache) snapshotCohorts(snap *Snapshot) {
 	for _, cohort := range c.hm.Cohorts() {
 		if hierarchy.HasCycle(cohort) {
 			continue
@@ -339,112 +372,149 @@ func (c *Cache) Snapshot(ctx context.Context, options ...SnapshotOption) (*Snaps
 			snap.UpdateCohortEdge(cohort.Name, cohort.Parent().Name)
 		}
 	}
-	log := ctrl.LoggerFrom(ctx)
-	cqNames := c.hm.ClusterQueues()
-	for _, cq := range cqNames {
+}
+
+func recordInactiveClusterQueues(log logr.Logger, snap *Snapshot, clusterQueues map[kueue.ClusterQueueReference]*clusterQueue) {
+	for _, cq := range clusterQueues {
 		if reason := skipInactiveCQReason(cq); reason != "" {
 			log.V(3).Info("Skipping ClusterQueue", "clusterQueue", klog.KRef("", string(cq.Name)), "reason", reason)
 			snap.InactiveClusterQueueSets.Insert(cq.Name)
+		}
+	}
+}
+
+func (c *Cache) snapshotTASFlavors(
+	ctx context.Context,
+	log logr.Logger,
+	snap *Snapshot,
+) (map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, error) {
+	flvTASCache := c.tasCache.Clone()
+	reserved := c.reservedTASWorkloads(flvTASCache)
+
+	snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
+	aggregatedDomainUsages := make(map[utiltas.TopologyDomainID]resources.Requests)
+	for _, cache := range flvTASCache {
+		c.snapshotTopologyDomainUsages(cache, aggregatedDomainUsages)
+	}
+	log.V(4).Info("Aggregated TAS usage across flavors")
+
+	tasSnapshots := make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot, len(flvTASCache))
+	for flavor, cache := range flvTASCache {
+		// Only when this flavor is aggregation targets,
+		// we should propagate aggregated domain usages to snapshot constructions.
+		var aggregatedDomainUsagesForFlavor map[utiltas.TopologyDomainID]resources.Requests
+		if utiltas.IsLowestLevelHostname(cache.topology.Levels) {
+			aggregatedDomainUsagesForFlavor = aggregatedDomainUsages
+		}
+		tasSnap, err := cache.snapshot(ctx, log, snap.nodesSnapshot, aggregatedDomainUsagesForFlavor)
+		if err != nil {
+			return nil, err
+		}
+		tasSnapshots[flavor] = tasSnap
+		if tasSnap.declaresHostnameLevel() {
+			snap.hostnameLeafTASFlavors[flavor] = tasSnap
+		}
+	}
+
+	c.applyResidualTASUsage(snap, tasSnapshots, reserved)
+	return tasSnapshots, nil
+}
+
+func (c *Cache) reservedTASWorkloads(flvTASCache map[kueue.ResourceFlavorReference]*TASFlavorCache) map[workload.Reference]*workload.Info {
+	if !features.Enabled(features.TASResidualPodAccounting) {
+		return nil
+	}
+	reserved := make(map[workload.Reference]*workload.Info)
+	for _, flavorCache := range flvTASCache {
+		c.collectFlavorReservedWorkloads(flavorCache, reserved)
+	}
+	return reserved
+}
+
+func (c *Cache) collectFlavorReservedWorkloads(flavorCache *TASFlavorCache, reserved map[workload.Reference]*workload.Info) {
+	flavorCache.RLock()
+	defer flavorCache.RUnlock()
+
+	for ref := range flavorCache.wlUsage {
+		cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref])
+		if cq == nil {
 			continue
 		}
+		if info := cq.Workloads[ref]; info != nil {
+			reserved[ref] = info
+		}
 	}
-	tasSnapshots := make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
-	if features.Enabled(features.TopologyAwareScheduling) {
-		flvTASCache := c.tasCache.Clone()
-		var reserved map[workload.Reference]*workload.Info
-		if features.Enabled(features.TASResidualPodAccounting) {
-			reserved = make(map[workload.Reference]*workload.Info)
-			for _, flavorCache := range flvTASCache {
-				flavorCache.RLock()
-				for ref := range flavorCache.wlUsage {
-					if cq := c.hm.ClusterQueue(c.workloadAssignedQueues[ref]); cq != nil {
-						if info := cq.Workloads[ref]; info != nil {
-							reserved[ref] = info
-						}
-					}
-				}
-				flavorCache.RUnlock()
-			}
-		}
+}
 
-		snap.hostnameLeafTASFlavors = make(map[kueue.ResourceFlavorReference]*TASFlavorSnapshot)
-		aggregatedDomainUsages := make(map[utiltas.TopologyDomainID]resources.Requests)
-		for _, cache := range flvTASCache {
-			c.snapshotTopologyDomainUsages(cache, aggregatedDomainUsages)
-		}
-		log.V(4).Info("Aggregated TAS usage across flavors")
-
-		for flavor, cache := range flvTASCache {
-			// Only when this flavor is aggregation targets,
-			// we should propagate aggregated domain usages to snapshot constructions.
-			var aggregatedDomainUsagesForFlavor map[utiltas.TopologyDomainID]resources.Requests
-			if utiltas.IsLowestLevelHostname(cache.topology.Levels) {
-				aggregatedDomainUsagesForFlavor = aggregatedDomainUsages
-			}
-			var err error
-			tasSnapshots[flavor], err = cache.snapshot(
-				ctx,
-				log,
-				aggregatedDomainUsagesForFlavor,
-			)
-			if err != nil {
-				return nil, err
-			}
-			if tasSnapshots[flavor].declaresHostnameLevel() {
-				snap.hostnameLeafTASFlavors[flavor] = tasSnapshots[flavor]
-			}
-		}
-		unreservedTASUsage, residualTASPods := c.tasCache.nonTasUsageCache.unreservedTASUsageAndPods(reserved)
-		snap.residualTASPods = residualTASPods
-		for _, snapshot := range tasSnapshots {
-			for nodeName, usage := range unreservedTASUsage {
-				if domainID, ok := snapshot.nodeToDomain[nodeName]; ok {
-					snapshot.addNonTASUsage(domainID, usage)
-				}
+func (c *Cache) applyResidualTASUsage(
+	snap *Snapshot,
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+	reserved map[workload.Reference]*workload.Info,
+) {
+	unreservedTASUsage, residualTASPods := c.tasCache.nonTasUsageCache.unreservedTASUsageAndPods(reserved)
+	snap.residualTASPods = residualTASPods
+	for _, snapshot := range tasSnapshots {
+		for nodeName, usage := range unreservedTASUsage {
+			if domainID, ok := snapshot.nodeToDomain[nodeName]; ok {
+				snapshot.addNonTASUsage(domainID, usage)
 			}
 		}
 	}
-	for _, cq := range cqNames {
+}
+
+func (c *Cache) snapshotActiveClusterQueues(
+	ctx context.Context,
+	snap *Snapshot,
+	clusterQueues map[kueue.ClusterQueueReference]*clusterQueue,
+	afsUsageLedger *queueafs.AfsUsageLedger,
+	tasSnapshots map[kueue.ResourceFlavorReference]*TASFlavorSnapshot,
+) error {
+	for _, cq := range clusterQueues {
 		if snap.InactiveClusterQueueSets.Has(cq.Name) {
 			continue
 		}
-		cqSnapshot, err := c.snapshotClusterQueue(ctx, cq, opts.afsUsageLedger)
+		cqSnapshot, err := c.snapshotClusterQueue(ctx, cq, afsUsageLedger)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		snap.AddClusterQueue(cqSnapshot)
 		if cq.HasParent() {
 			snap.UpdateClusterQueueEdge(cq.Name, cq.Parent().Name)
 		}
-		if features.Enabled(features.TopologyAwareScheduling) {
-			for tasFlv, s := range tasSnapshots {
-				if cq.flavorInUse(tasFlv) {
-					cqSnapshot.TASFlavors[tasFlv] = s
-				}
+		if !features.Enabled(features.TopologyAwareScheduling) {
+			continue
+		}
+		for tasFlv, s := range tasSnapshots {
+			if cq.flavorInUse(tasFlv) {
+				cqSnapshot.TASFlavors[tasFlv] = s
 			}
 		}
 	}
-	// Shallow copy is enough
-	maps.Copy(snap.ResourceFlavors, c.resourceFlavors)
-	return &snap, nil
+	return nil
 }
 
 func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
-	nodes := c.tasCache.nodesCache.getAllNodes()
+	// Set up native NodeFeasibilityEvaluator
+	snap.NativeNodeEvaluator = newNativeNodeEvaluator(snap.nodesSnapshot)
+
+	useSimulator := features.Enabled(features.SchedulerLibraryIntegration)
+	useDRAChecker := features.Enabled(features.KueueDRADeviceFeasibility)
+	if !useSimulator && !useDRAChecker {
+		return nil
+	}
+	if useSimulator && c.simulatorFactory == nil {
+		return errors.New("scheduler-library simulator not configured")
+	}
+
+	allNodes := snap.nodesSnapshot.nodes
 	assumed := c.assumedWorkloads()
 
-	// Set up native NodeFeasibilityEvaluator
-	snap.NativeNodeEvaluator = newNativeNodeEvaluator()
-
 	// Set up SchedulerSimulator
-	if features.Enabled(features.SchedulerLibraryIntegration) {
-		if c.simulatorFactory == nil {
-			return errors.New("scheduler-library simulator not configured")
-		}
+	if useSimulator {
 		var err error
 		snap.SchedulerSimulator, err = c.simulatorFactory.NewSimulator(
 			ctx,
-			nodes,
+			allNodes,
 			c.podTracker,
 			simulator.WithAssumedWorkloads(assumed),
 		)
@@ -454,17 +524,18 @@ func (c *Cache) setupTAS(ctx context.Context, snap *Snapshot) error {
 	}
 
 	// If DRA supported, wrap eligible objects with the DRA Checker
-	if features.Enabled(features.KueueDRADeviceFeasibility) {
+	if useDRAChecker {
 		snap.DRAChecker = schddra.NewChecker(
 			c.client,
 			&c.draSelectorsCache,
 			c.deviceTaintRulesServed,
 			schddra.SnapshotState{
-				Nodes:              nodes,
+				Nodes:              allNodes,
 				Pods:               c.podTracker,
 				AssumedWorkloads:   assumed,
 				Ownership:          podOwnership,
 				DRABackedResources: c.draBackedResources,
+				Counts:             &c.draCountCache,
 			},
 		)
 		snap.NativeNodeEvaluator = snap.DRAChecker.WrapNodeFeasibilityEvaluator(snap.NativeNodeEvaluator)

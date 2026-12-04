@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package evict
+package workload
 
 import (
 	"context"
@@ -106,37 +106,48 @@ func SetEvictedCondition(w *kueue.Workload, now time.Time, reason string, messag
 	return apimeta.SetStatusCondition(&w.Status.Conditions, condition)
 }
 
-type Option func(*Options)
+func SetPreemptedCondition(w *kueue.Workload, now time.Time, reason string, message string) bool {
+	condition := metav1.Condition{
+		Type:               kueue.WorkloadPreempted,
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(now),
+		Reason:             reason,
+		Message:            api.TruncateConditionMessage(message),
+	}
+	return apimeta.SetStatusCondition(&w.Status.Conditions, condition)
+}
 
-type Options struct {
+type EvictOption func(*EvictOptions)
+
+type EvictOptions struct {
 	CustomPrepare           func(wl *kueue.Workload)
 	StrictApply             bool
 	RetryOnConflictForPatch bool
 }
 
-func defaultOptions() *Options {
-	return &Options{
+func defaultEvictOptions() *EvictOptions {
+	return &EvictOptions{
 		CustomPrepare: nil,
 		StrictApply:   true,
 	}
 }
 
-func WithCustomPrepare(customPrepare func(wl *kueue.Workload)) Option {
-	return func(o *Options) {
+func WithEvictCustomPrepare(customPrepare func(wl *kueue.Workload)) EvictOption {
+	return func(o *EvictOptions) {
 		if customPrepare != nil {
 			o.CustomPrepare = customPrepare
 		}
 	}
 }
 
-func WithLooseOnApply() Option {
-	return func(o *Options) {
+func WithEvictLooseOnApply() EvictOption {
+	return func(o *EvictOptions) {
 		o.StrictApply = false
 	}
 }
 
-func WithRetryOnConflict() Option {
-	return func(o *Options) {
+func WithEvictRetryOnConflict() EvictOption {
+	return func(o *EvictOptions) {
 		o.RetryOnConflictForPatch = true
 	}
 }
@@ -155,9 +166,9 @@ func Evict(
 	recordLocalQueueMetrics func(logr.Logger, *kueue.Workload, func()),
 	tracker *roletracker.RoleTracker,
 	cl *metrics.CustomLabels,
-	options ...Option,
+	options ...EvictOption,
 ) error {
-	opts := defaultOptions()
+	opts := defaultEvictOptions()
 	for _, opt := range options {
 		opt(opts)
 	}
@@ -214,6 +225,28 @@ func Evict(
 		metrics.ReportEvictedWorkloadsOnce(wl.Status.Admission.ClusterQueue, reason, string(underlyingCause), patching.PriorityClassName(wl), cl.CQGet(wl.Status.Admission.ClusterQueue), tracker)
 	}
 	return nil
+}
+
+// IsRequeuedOnEviction reports whether a Workload evicted for the given reason
+// can be requeued immediately. Other eviction reasons wait for a backoff or for
+// the underlying condition (such as queue stop or deactivation) to clear.
+func IsRequeuedOnEviction(evictionReason string) bool {
+	return evictionReason == kueue.WorkloadEvictedByPreemption || evictionReason == kueue.WorkloadEvictedDueToNodeFailures
+}
+
+// ReleaseQuotaAfterEviction completes eviction by recording the WorkloadRequeued
+// condition from evCond and unsetting the quota reservation.
+// Returns whether any change was done.
+func ReleaseQuotaAfterEviction(wl *kueue.Workload, evCond *metav1.Condition, requeued bool, now time.Time) bool {
+	updated := SetRequeuedCondition(wl, evCond.Reason, evCond.Message, requeued)
+	reason := UnadmittedWorkloadReasonWithFallback(
+		kueue.WorkloadQuotaReservedReasonPendingEvaluation,
+		kueue.WorkloadPending, //nolint:staticcheck // SA1019: fallback
+	)
+	if UnsetQuotaReservationWithCondition(wl, reason, evCond.Message, now) {
+		updated = true
+	}
+	return updated
 }
 
 func prepareForEviction(w *kueue.Workload, now time.Time, reason, message string) {
@@ -280,6 +313,33 @@ func closeAllPreemptionGates(w *kueue.Workload, now time.Time) {
 		w.Status.PreemptionGates[i].Position = kueue.PreemptionGatePositionClosed
 		w.Status.PreemptionGates[i].LastTransitionTime = metav1.NewTime(now)
 	}
+}
+
+// EvictionPendingLatency returns cluster queue, eviction reason, and latency from the WorkloadEvicted
+// condition's last transition until now when oldWl→newWl is the quota-release eviction→pending
+// transition that should record workload_eviction_latency_seconds. Otherwise ok is false and other
+// return values are zero.
+func EvictionPendingLatency(oldWl, newWl *kueue.Workload, now time.Time) (kueue.ClusterQueueReference, string, time.Duration, bool) {
+	if oldWl == nil || newWl == nil {
+		return "", "", 0, false
+	}
+	prevStatus := Status(oldWl)
+	newStatus := Status(newWl)
+	if !FromQuotaReservedOrAdmittedToPending(prevStatus, newStatus) {
+		return "", "", 0, false
+	}
+	c := apimeta.FindStatusCondition(newWl.Status.Conditions, kueue.WorkloadEvicted)
+	if c == nil || c.Status != metav1.ConditionTrue {
+		return "", "", 0, false
+	}
+	if oldWl.Status.Admission == nil {
+		return "", "", 0, false
+	}
+	cq := oldWl.Status.Admission.ClusterQueue
+	if cq == "" {
+		return "", "", 0, false
+	}
+	return cq, c.Reason, now.Sub(c.LastTransitionTime.Time), true
 }
 
 func reportEvictedWorkload(log logr.Logger, recorder events.EventRecorder, wl *kueue.Workload, cqName kueue.ClusterQueueReference,

@@ -14,11 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package finish
+package workload
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -35,8 +34,6 @@ import (
 	utiltesting "sigs.k8s.io/kueue/pkg/util/testing"
 	utiltestingapi "sigs.k8s.io/kueue/pkg/util/testing/v1beta2"
 )
-
-var errTest = errors.New("test error")
 
 func TestFinish(t *testing.T) {
 	const (
@@ -142,6 +139,70 @@ func TestFinish(t *testing.T) {
 				return a.Type < b.Type
 			})); diff != "" {
 				t.Errorf("Unexpected workload (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestTotalExecutionTime(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	admission := utiltestingapi.MakeAdmission("cq").Obj()
+
+	cases := map[string]struct {
+		wl   *kueue.Workload
+		want *time.Duration
+	}{
+		"admitted and finished": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				ReserveQuotaAt(admission, now).
+				AdmittedAt(true, now).
+				FinishedAt(now.Add(10 * time.Second)).
+				Obj(),
+			want: new(10 * time.Second),
+		},
+		"not admitted": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").Obj(),
+		},
+		"admitted but not finished": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				ReserveQuotaAt(admission, now).
+				AdmittedAt(true, now).
+				Obj(),
+		},
+		"admitted false": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				ReserveQuotaAt(admission, now).
+				AdmittedAt(false, now).
+				FinishedAt(now.Add(10 * time.Second)).
+				Obj(),
+		},
+		"finished condition false": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				ReserveQuotaAt(admission, now).
+				AdmittedAt(true, now).
+				Condition(metav1.Condition{
+					Type:               kueue.WorkloadFinished,
+					Status:             metav1.ConditionFalse,
+					LastTransitionTime: metav1.NewTime(now.Add(10 * time.Second)),
+					Reason:             "ByTest",
+				}).
+				Obj(),
+		},
+		"with accumulated past execution time": {
+			wl: utiltestingapi.MakeWorkload("wl", "ns").
+				ReserveQuotaAt(admission, now).
+				AdmittedAt(true, now).
+				FinishedAt(now.Add(5 * time.Second)).
+				PastAdmittedTime(30).
+				Obj(),
+			want: new(35 * time.Second),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			got := TotalExecutionTime(tc.wl)
+			if diff := cmp.Diff(tc.want, got); diff != "" {
+				t.Errorf("Unexpected total execution time (-want,+got):\n%s", diff)
 			}
 		})
 	}
