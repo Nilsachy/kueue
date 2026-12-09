@@ -28,9 +28,18 @@ import (
 //
 // PreemptionConfigPreemptionCandidateSelector defines the selection criteria for workloads that are candidates for preemption.
 // All specified criteria within a candidate selector are combined using logical AND (a candidate workload must satisfy all set fields).
+// Cross-field constraints on excludeScope are enforced by the PreemptionConfig validating webhook.
 type PreemptionConfigPreemptionCandidateSelectorApplyConfiguration struct {
 	// scope specifies the queue or cohort relation boundary of candidates to the preemptor workload.
 	Scope *kueuev1alpha1.PreemptionConfigPreemptionQueueScope `json:"scope,omitempty"`
+	// excludeScope excludes an inner queue or cohort boundary from candidates matched by scope.
+	// Scopes are ordered from narrowest to widest:
+	// WithinLocalQueue < WithinClusterQueue < WithinParentCohort < WithinCohortTree < AnyClusterQueue.
+	// excludeScope must be strictly narrower than scope and cannot be AnyClusterQueue.
+	// For example, scope: WithinCohortTree with excludeScope: WithinClusterQueue matches other
+	// ClusterQueues in the same cohort tree and skips the preemptor's own ClusterQueue.
+	// Excludes nothing if not set.
+	ExcludeScope *kueuev1alpha1.PreemptionConfigPreemptionQueueScope `json:"excludeScope,omitempty"`
 	// clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
 	// Accepts all if not set.
 	ClusterQueueSelector *v1.LabelSelectorApplyConfiguration `json:"clusterQueueSelector,omitempty"`
@@ -67,6 +76,14 @@ func PreemptionConfigPreemptionCandidateSelector() *PreemptionConfigPreemptionCa
 // If called multiple times, the Scope field is set to the value of the last call.
 func (b *PreemptionConfigPreemptionCandidateSelectorApplyConfiguration) WithScope(value kueuev1alpha1.PreemptionConfigPreemptionQueueScope) *PreemptionConfigPreemptionCandidateSelectorApplyConfiguration {
 	b.Scope = &value
+	return b
+}
+
+// WithExcludeScope sets the ExcludeScope field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ExcludeScope field is set to the value of the last call.
+func (b *PreemptionConfigPreemptionCandidateSelectorApplyConfiguration) WithExcludeScope(value kueuev1alpha1.PreemptionConfigPreemptionQueueScope) *PreemptionConfigPreemptionCandidateSelectorApplyConfiguration {
+	b.ExcludeScope = &value
 	return b
 }
 

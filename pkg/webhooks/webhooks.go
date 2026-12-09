@@ -46,6 +46,10 @@ func Setup(mgr ctrl.Manager, roleTracker *roletracker.RoleTracker) (string, erro
 		return "LocalQueue", err
 	}
 
+	if err := setupWebhookForPreemptionConfig(mgr, roleTracker); err != nil {
+		return "PreemptionConfig", err
+	}
+
 	return "", nil
 }
 

@@ -266,11 +266,23 @@ const (
 
 // PreemptionConfigPreemptionCandidateSelector defines the selection criteria for workloads that are candidates for preemption.
 // All specified criteria within a candidate selector are combined using logical AND (a candidate workload must satisfy all set fields).
+// Cross-field constraints on excludeScope are enforced by the PreemptionConfig validating webhook.
 type PreemptionConfigPreemptionCandidateSelector struct {
 	// scope specifies the queue or cohort relation boundary of candidates to the preemptor workload.
 	//
 	// +required
 	Scope PreemptionConfigPreemptionQueueScope `json:"scope,omitempty"`
+
+	// excludeScope excludes an inner queue or cohort boundary from candidates matched by scope.
+	// Scopes are ordered from narrowest to widest:
+	// WithinLocalQueue < WithinClusterQueue < WithinParentCohort < WithinCohortTree < AnyClusterQueue.
+	// excludeScope must be strictly narrower than scope and cannot be AnyClusterQueue.
+	// For example, scope: WithinCohortTree with excludeScope: WithinClusterQueue matches other
+	// ClusterQueues in the same cohort tree and skips the preemptor's own ClusterQueue.
+	// Excludes nothing if not set.
+	//
+	// +optional
+	ExcludeScope *PreemptionConfigPreemptionQueueScope `json:"excludeScope,omitempty"`
 
 	// clusterQueueSelector defines label selector constraints on candidate ClusterQueues.
 	// Accepts all if not set.

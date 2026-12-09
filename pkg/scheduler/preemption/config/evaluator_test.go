@@ -407,6 +407,119 @@ func TestPreemptionEvaluatorCandidates(t *testing.T) {
 			preemptorCq:    "a",
 			wantCandidates: []string{"a1", "a-sib1"},
 		},
+		"excludeScope WithinClusterQueue selects candidates from the other ClusterQueues of the scope only": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("subA").Parent("root").Obj(),
+				utiltestingapi.MakeCohort("subB").Parent("root").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").Cohort("subA").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("a-sibling").Cohort("subA").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("b").Cohort("subB").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("standalone").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+			},
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rule("test", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinCohortTree).
+						ExcludeScope(kueuealpha.WithinClusterQueue).Obj(),
+				).Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a-sib1").SimpleReserveQuota("a-sibling", "default", now).Obj(),
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("standalone1").SimpleReserveQuota("standalone", "default", now).Obj(),
+			},
+			preemptorWl:    unitWl.Clone().Name("incoming").Obj(),
+			preemptorCq:    "a",
+			wantCandidates: []string{"a-sib1", "b1"},
+		},
+		"excludeScope WithinParentCohort selects candidates from outside of the immediate parent cohort only": {
+			cohorts: []*kueue.Cohort{
+				utiltestingapi.MakeCohort("root").Obj(),
+				utiltestingapi.MakeCohort("subA").Parent("root").Obj(),
+				utiltestingapi.MakeCohort("subB").Parent("root").Obj(),
+			},
+			clusterQueues: []*kueue.ClusterQueue{
+				utiltestingapi.MakeClusterQueue("a").Cohort("subA").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("a-sibling").Cohort("subA").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("b").Cohort("subB").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+				utiltestingapi.MakeClusterQueue("standalone").
+					ResourceGroup(*utiltestingapi.MakeFlavorQuotas("default").Resource(corev1.ResourceCPU, "1").Obj()).Obj(),
+			},
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rule("test", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinCohortTree).
+						ExcludeScope(kueuealpha.WithinParentCohort).Obj(),
+				).Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("a-sib1").SimpleReserveQuota("a-sibling", "default", now).Obj(),
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+				*unitWl.Clone().Name("standalone1").SimpleReserveQuota("standalone", "default", now).Obj(),
+			},
+			preemptorWl:    unitWl.Clone().Name("incoming").Obj(),
+			preemptorCq:    "a",
+			wantCandidates: []string{"b1"},
+		},
+		"excludeScope WithinLocalQueue selects candidates from the other LocalQueues of the scope only": {
+			clusterQueues: baseCqs,
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rule("test", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+						ExcludeScope(kueuealpha.WithinLocalQueue).Obj(),
+				).Obj(),
+			admitted: []kueue.Workload{
+				*utiltestingapi.MakeWorkload("same-lq", "ns1").Request(corev1.ResourceCPU, "1").Queue("lq1").SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("diff-lq", "ns1").Request(corev1.ResourceCPU, "1").Queue("lq2").SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("diff-ns", "ns2").Request(corev1.ResourceCPU, "1").Queue("lq1").SimpleReserveQuota("a", "default", now).Obj(),
+				*utiltestingapi.MakeWorkload("diff-cq", "ns1").Request(corev1.ResourceCPU, "1").Queue("lq3").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			preemptorWl:    utiltestingapi.MakeWorkload("incoming", "ns1").Request(corev1.ResourceCPU, "1").Queue("lq1").Obj(),
+			preemptorCq:    "a",
+			wantCandidates: []string{"diff-lq", "diff-ns"},
+		},
+		"excludeScope as wide as scope selects no candidates": {
+			clusterQueues: baseCqs,
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rule("test", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinClusterQueue).
+						ExcludeScope(kueuealpha.WithinClusterQueue).Obj(),
+				).Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+				*unitWl.Clone().Name("b1").SimpleReserveQuota("b", "default", now).Obj(),
+			},
+			preemptorWl:    unitWl.Clone().Name("a-incoming").Obj(),
+			preemptorCq:    "a",
+			wantCandidates: []string{},
+		},
+		"returns error for candidate selector with unsupported excludeScope": {
+			clusterQueues: baseCqs,
+			config: *utiltestingalpha.MakePreemptionConfig("test").
+				Rule("test", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.AnyClusterQueue).
+						ExcludeScope(kueuealpha.AnyClusterQueue).Obj(),
+				).Obj(),
+			admitted: []kueue.Workload{
+				*unitWl.Clone().Name("a1").SimpleReserveQuota("a", "default", now).Obj(),
+			},
+			preemptorWl: unitWl.Clone().Name("a-incoming").Obj(),
+			preemptorCq: "a",
+			wantErrs: []*filters.FilterBuildError{
+				{
+					Filter: filters.FilterExcludeScope,
+					Reason: filters.ReasonUnsupportedScope,
+				},
+			},
+		},
 		"returns candidates from ClusterQueues not under the same root": {
 			clusterQueues: []*kueue.ClusterQueue{
 				utiltestingapi.MakeClusterQueue("a").

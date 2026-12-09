@@ -458,6 +458,12 @@ func MakeCandidateSelector(scope kueuealpha.PreemptionConfigPreemptionQueueScope
 	}
 }
 
+// ExcludeScope sets the candidate selector's excludeScope.
+func (w *CandidateSelectorWrapper) ExcludeScope(excludeScope kueuealpha.PreemptionConfigPreemptionQueueScope) *CandidateSelectorWrapper {
+	w.PreemptionConfigPreemptionCandidateSelector.ExcludeScope = &excludeScope
+	return w
+}
+
 // LabelSelector sets the candidate workload label selector.
 func (w *CandidateSelectorWrapper) LabelSelector(ls *metav1.LabelSelector) *CandidateSelectorWrapper {
 	w.PreemptionConfigPreemptionCandidateSelector.LabelSelector = ls

@@ -23,6 +23,7 @@ import (
 
 const (
 	FilterScope                          = "Scope"
+	FilterExcludeScope                   = "ExcludeScope"
 	FilterClusterQueueSelector           = "ClusterQueueSelector"
 	FilterLabelSelector                  = "LabelSelector"
 	FilterPriority                       = "Priority"

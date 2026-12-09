@@ -215,6 +215,53 @@ func TestClusterQueueScopeFilters(t *testing.T) {
 			candidateCQ: cq1SubA1,
 			wantMatch:   false,
 		},
+
+		// 4. Exclude Filter Tests
+		"Exclude WithinClusterQueue: candidate in exact same CQ as preemptor rejected": {
+			filter:      NewExcludeClusterQueueFilter(NewWithinClusterQueueFilter("cq1SubA1")),
+			candidateCQ: cq1SubA1,
+			wantMatch:   false,
+		},
+		"Exclude WithinClusterQueue: sibling CQ in same cohort matches": {
+			filter:      NewExcludeClusterQueueFilter(NewWithinClusterQueueFilter("cq1SubA1")),
+			candidateCQ: cq2SubA1,
+			wantMatch:   true,
+		},
+		"Exclude WithinParentCohort: candidate in exact same CQ as preemptor rejected": {
+			filter:      NewExcludeClusterQueueFilter(NewWithinParentCohortFilter("cq1SubA1", snapshot)),
+			candidateCQ: cq1SubA1,
+			wantMatch:   false,
+		},
+		"Exclude WithinParentCohort: sibling CQ in same immediate parent cohort rejected": {
+			filter:      NewExcludeClusterQueueFilter(NewWithinParentCohortFilter("cq1SubA1", snapshot)),
+			candidateCQ: cq2SubA1,
+			wantMatch:   false,
+		},
+		"Exclude WithinParentCohort: sibling sub-cohort under same root matches": {
+			filter:      NewExcludeClusterQueueFilter(NewWithinParentCohortFilter("cq1SubA1", snapshot)),
+			candidateCQ: cq3SubA2,
+			wantMatch:   true,
+		},
+		"Exclude WithinParentCohort: standalone preemptor rejects candidate in its own CQ": {
+			filter:      NewExcludeClusterQueueFilter(NewWithinParentCohortFilter("cqStandalone1", snapshot)),
+			candidateCQ: cqStandalone1,
+			wantMatch:   false,
+		},
+		"Exclude WithinCohortTree: candidate in sibling sub-cohort sharing root rejected": {
+			filter:      NewExcludeClusterQueueFilter(NewWithinCohortTreeFilter("cq1SubA1", snapshot)),
+			candidateCQ: cq3SubA2,
+			wantMatch:   false,
+		},
+		"Exclude WithinCohortTree: candidate in disjoint cohort tree matches": {
+			filter:      NewExcludeClusterQueueFilter(NewWithinCohortTreeFilter("cq1SubA1", snapshot)),
+			candidateCQ: cq4SubB,
+			wantMatch:   true,
+		},
+		"Exclude WithinCohortTree: standalone candidate matches for preemptor with cohort tree": {
+			filter:      NewExcludeClusterQueueFilter(NewWithinCohortTreeFilter("cq1SubA1", snapshot)),
+			candidateCQ: cqStandalone1,
+			wantMatch:   true,
+		},
 	}
 
 	for name, tc := range cases {
@@ -227,35 +274,54 @@ func TestClusterQueueScopeFilters(t *testing.T) {
 	}
 }
 
-func TestWithinLocalQueueFilter(t *testing.T) {
+func TestWorkloadScopeFilters(t *testing.T) {
 	_, log := utiltesting.ContextWithLog(t)
-	filter := NewWithinLocalQueueFilter("ns1", "lq1")
 
 	cases := map[string]struct {
+		filter    WorkloadFilter
 		candidate *workload.Info
 		wantMatch bool
 	}{
 		"matching namespace and queue name": {
+			filter:    NewWithinLocalQueueFilter("ns1", "lq1"),
 			candidate: workload.NewInfo(log, utiltestingapi.MakeWorkload("c-exact", "ns1").Queue("lq1").Obj()),
 			wantMatch: true,
 		},
 		"different local queue name rejected": {
+			filter:    NewWithinLocalQueueFilter("ns1", "lq1"),
 			candidate: workload.NewInfo(log, utiltestingapi.MakeWorkload("c-diff-lq", "ns1").Queue("lq2").Obj()),
 			wantMatch: false,
 		},
 		"different namespace rejected": {
+			filter:    NewWithinLocalQueueFilter("ns1", "lq1"),
 			candidate: workload.NewInfo(log, utiltestingapi.MakeWorkload("c-diff-ns", "ns2").Queue("lq1").Obj()),
 			wantMatch: false,
 		},
 		"different namespace and queue name rejected": {
+			filter:    NewWithinLocalQueueFilter("ns1", "lq1"),
 			candidate: workload.NewInfo(log, utiltestingapi.MakeWorkload("c-diff-both", "ns2").Queue("lq2").Obj()),
 			wantMatch: false,
+		},
+		"Exclude: matching namespace and queue name rejected": {
+			filter:    NewExcludeWorkloadFilter(NewWithinLocalQueueFilter("ns1", "lq1")),
+			candidate: workload.NewInfo(log, utiltestingapi.MakeWorkload("c-exact", "ns1").Queue("lq1").Obj()),
+			wantMatch: false,
+		},
+		"Exclude: different local queue name matches": {
+			filter:    NewExcludeWorkloadFilter(NewWithinLocalQueueFilter("ns1", "lq1")),
+			candidate: workload.NewInfo(log, utiltestingapi.MakeWorkload("c-diff-lq", "ns1").Queue("lq2").Obj()),
+			wantMatch: true,
+		},
+		"Exclude: different namespace matches": {
+			filter:    NewExcludeWorkloadFilter(NewWithinLocalQueueFilter("ns1", "lq1")),
+			candidate: workload.NewInfo(log, utiltestingapi.MakeWorkload("c-diff-ns", "ns2").Queue("lq1").Obj()),
+			wantMatch: true,
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			gotMatch := filter.Matches(tc.candidate)
+			gotMatch := tc.filter.Matches(tc.candidate)
 			if gotMatch != tc.wantMatch {
 				t.Errorf("Matches() = %v, want %v", gotMatch, tc.wantMatch)
 			}

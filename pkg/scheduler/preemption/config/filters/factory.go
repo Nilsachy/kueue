@@ -47,6 +47,10 @@ func NewCandidateFilters(
 	if err != nil {
 		errs = append(errs, err)
 	}
+	cqExcludeScopeFilters, wlExcludeScopeFilters, err := buildExcludeScopeFilters(selector.ExcludeScope, preemptor, snapshot)
+	if err != nil {
+		errs = append(errs, err)
+	}
 	cqLabelFilter, err := buildClusterQueueLabelFilter(selector.ClusterQueueSelector)
 	if err != nil {
 		errs = append(errs, err)
@@ -78,12 +82,14 @@ func NewCandidateFilters(
 
 	var cqFilters []ClusterQueueFilter
 	cqFilters = append(cqFilters, cqScopeFilters...)
+	cqFilters = append(cqFilters, cqExcludeScopeFilters...)
 	if cqLabelFilter != nil {
 		cqFilters = append(cqFilters, cqLabelFilter)
 	}
 
 	var wlFilters []WorkloadFilter
 	wlFilters = append(wlFilters, wlScopeFilters...)
+	wlFilters = append(wlFilters, wlExcludeScopeFilters...)
 	if wlLabelFilter != nil {
 		wlFilters = append(wlFilters, wlLabelFilter)
 	}
@@ -132,6 +138,51 @@ func buildScopeFilters(
 			Filter: FilterScope,
 			Reason: ReasonUnsupportedScope,
 			Err:    fmt.Errorf("unsupported scope %q", scope),
+		}
+	}
+}
+
+// buildExcludeScopeFilters returns filters that reject candidates inside excludeScope.
+//
+// The webhook rejects an excludeScope that is not narrower than scope. If one is stored
+// anyway, it needs no special handling: it excludes everything in scope, so the selector
+// matches nothing.
+func buildExcludeScopeFilters(
+	excludeScope *kueuealpha.PreemptionConfigPreemptionQueueScope,
+	preemptor *workload.Info,
+	snapshot *schdcache.Snapshot,
+) ([]ClusterQueueFilter, []WorkloadFilter, *FilterBuildError) {
+	if excludeScope == nil {
+		return nil, nil, nil
+	}
+	switch *excludeScope {
+	case kueuealpha.WithinLocalQueue:
+		// Other LocalQueues of the same ClusterQueue stay eligible, so filter per workload.
+		return nil, []WorkloadFilter{
+			NewExcludeWorkloadFilter(NewWithinLocalQueueFilter(preemptor.Obj.Namespace, preemptor.Obj.Spec.QueueName)),
+		}, nil
+
+	case kueuealpha.WithinClusterQueue:
+		return []ClusterQueueFilter{
+			NewExcludeClusterQueueFilter(NewWithinClusterQueueFilter(preemptor.ClusterQueue)),
+		}, nil, nil
+
+	case kueuealpha.WithinParentCohort:
+		return []ClusterQueueFilter{
+			NewExcludeClusterQueueFilter(NewWithinParentCohortFilter(preemptor.ClusterQueue, snapshot)),
+		}, nil, nil
+
+	case kueuealpha.WithinCohortTree:
+		return []ClusterQueueFilter{
+			NewExcludeClusterQueueFilter(NewWithinCohortTreeFilter(preemptor.ClusterQueue, snapshot)),
+		}, nil, nil
+
+	default:
+		// AnyClusterQueue would exclude everything; reject it like an unknown value.
+		return nil, nil, &FilterBuildError{
+			Filter: FilterExcludeScope,
+			Reason: ReasonUnsupportedScope,
+			Err:    fmt.Errorf("unsupported excludeScope %q", *excludeScope),
 		}
 	}
 }

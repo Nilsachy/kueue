@@ -19,9 +19,11 @@ package core
 import (
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"github.com/onsi/gomega/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	kueuealpha "sigs.k8s.io/kueue/apis/kueue/v1alpha1"
+	utiltestingalpha "sigs.k8s.io/kueue/pkg/util/testing/v1alpha1"
 	"sigs.k8s.io/kueue/test/util/behavioral"
 	behavioralintegration "sigs.k8s.io/kueue/test/util/behavioral/integration"
 )
@@ -31,6 +33,8 @@ const (
 	negativeValueErrorMessage             = "should be greater than or equal to 0"
 	podPriorityClassKindErrorMessage      = "only the PriorityClass kind is allowed for the scheduling.k8s.io group"
 	workloadPriorityClassKindErrorMessage = "only the WorkloadPriorityClass kind is allowed for the kueue.x-k8s.io group"
+	excludeScopeNotNarrowerErrorMessage   = "must be strictly narrower than scope"
+	excludeScopeAnyClusterQueueMessage    = "must not be AnyClusterQueue"
 )
 
 func makePreemptionConfigWithNumericLabel(name string, minValue, maxValue *int32) *kueuealpha.PreemptionConfig {
@@ -247,6 +251,46 @@ var _ = ginkgo.Describe("PreemptionConfig Validation", func() {
 				"spec.rules[0].candidateSelectors[0].priority.mode",
 			),
 		)
+
+		ginkgo.DescribeTable("Validate excludeScope",
+			func(scope, excludeScope kueuealpha.PreemptionConfigPreemptionQueueScope, matcher types.GomegaMatcher) {
+				pc := utiltestingalpha.MakePreemptionConfig("pc-exclude-scope").
+					Rule("rule", kueuealpha.Always,
+						utiltestingalpha.MakeCandidateSelector(scope).ExcludeScope(excludeScope).Obj()).
+					Obj()
+
+				err := k8sClient.Create(ctx, pc)
+				if err == nil {
+					ginkgo.DeferCleanup(func() {
+						behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, pc, true)
+					})
+				}
+				gomega.Expect(err).To(matcher)
+			},
+			ginkgo.Entry("Allow excluding the LocalQueue from the ClusterQueue",
+				kueuealpha.WithinClusterQueue, kueuealpha.WithinLocalQueue, gomega.Succeed()),
+			ginkgo.Entry("Allow excluding the ClusterQueue from the parent cohort",
+				kueuealpha.WithinParentCohort, kueuealpha.WithinClusterQueue, gomega.Succeed()),
+			ginkgo.Entry("Allow excluding the parent cohort from the cohort tree",
+				kueuealpha.WithinCohortTree, kueuealpha.WithinParentCohort, gomega.Succeed()),
+			ginkgo.Entry("Allow excluding the cohort tree from any ClusterQueue",
+				kueuealpha.AnyClusterQueue, kueuealpha.WithinCohortTree, gomega.Succeed()),
+			ginkgo.Entry("Disallow excludeScope equal to scope",
+				kueuealpha.WithinClusterQueue, kueuealpha.WithinClusterQueue,
+				behavioralintegration.BeForbiddenErrorWithMessage(excludeScopeNotNarrowerErrorMessage)),
+			ginkgo.Entry("Disallow excludeScope wider than scope",
+				kueuealpha.WithinClusterQueue, kueuealpha.WithinCohortTree,
+				behavioralintegration.BeForbiddenErrorWithMessage(excludeScopeNotNarrowerErrorMessage)),
+			ginkgo.Entry("Disallow excludeScope with the narrowest scope",
+				kueuealpha.WithinLocalQueue, kueuealpha.WithinLocalQueue,
+				behavioralintegration.BeForbiddenErrorWithMessage(excludeScopeNotNarrowerErrorMessage)),
+			ginkgo.Entry("Disallow excludeScope AnyClusterQueue",
+				kueuealpha.AnyClusterQueue, kueuealpha.AnyClusterQueue,
+				behavioralintegration.BeForbiddenErrorWithMessage(excludeScopeAnyClusterQueueMessage)),
+			ginkgo.Entry("Disallow excludeScope which is not a scope",
+				kueuealpha.AnyClusterQueue, kueuealpha.PreemptionConfigPreemptionQueueScope("OtherClusterQueues"),
+				behavioralintegration.BeInvalidErrorWithMessage("spec.rules[0].candidateSelectors[0].excludeScope")),
+		)
 	})
 
 	ginkgo.When("Updating PreemptionConfig", func() {
@@ -296,6 +340,48 @@ var _ = ginkgo.Describe("PreemptionConfig Validation", func() {
 				fetched.Spec.Rules[0].CandidateSelectors[0].NumericLabels[0].MaxValue = new(int32(-1))
 				err := k8sClient.Update(ctx, &fetched)
 				gomega.Expect(err).To(behavioralintegration.BeInvalidErrorWithMessage(negativeValueErrorMessage))
+			})
+		})
+
+		ginkgo.It("Should validate excludeScope on update", func() {
+			pc := utiltestingalpha.MakePreemptionConfig("pc-exclude-scope-update").
+				Rule("rule", kueuealpha.Always,
+					utiltestingalpha.MakeCandidateSelector(kueuealpha.WithinParentCohort).Obj()).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, pc)
+			ginkgo.DeferCleanup(func() {
+				behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, pc, true)
+			})
+
+			ginkgo.By("Rejecting an update that sets excludeScope equal to scope", func() {
+				var fetched kueuealpha.PreemptionConfig
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pc), &fetched)).To(gomega.Succeed())
+				fetched.Spec.Rules[0].CandidateSelectors[0].ExcludeScope = new(kueuealpha.WithinParentCohort)
+				err := k8sClient.Update(ctx, &fetched)
+				gomega.Expect(err).To(behavioralintegration.BeForbiddenErrorWithMessage(excludeScopeNotNarrowerErrorMessage))
+			})
+
+			ginkgo.By("Allowing an update that sets excludeScope narrower than scope", func() {
+				var fetched kueuealpha.PreemptionConfig
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pc), &fetched)).To(gomega.Succeed())
+				fetched.Spec.Rules[0].CandidateSelectors[0].ExcludeScope = new(kueuealpha.WithinClusterQueue)
+				gomega.Expect(k8sClient.Update(ctx, &fetched)).To(gomega.Succeed())
+			})
+
+			ginkgo.By("Rejecting an update that narrows scope down to excludeScope", func() {
+				var fetched kueuealpha.PreemptionConfig
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pc), &fetched)).To(gomega.Succeed())
+				fetched.Spec.Rules[0].CandidateSelectors[0].Scope = kueuealpha.WithinClusterQueue
+				err := k8sClient.Update(ctx, &fetched)
+				gomega.Expect(err).To(behavioralintegration.BeForbiddenErrorWithMessage(excludeScopeNotNarrowerErrorMessage))
+			})
+
+			ginkgo.By("Allowing an update that removes excludeScope", func() {
+				var fetched kueuealpha.PreemptionConfig
+				gomega.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pc), &fetched)).To(gomega.Succeed())
+				fetched.Spec.Rules[0].CandidateSelectors[0].Scope = kueuealpha.WithinClusterQueue
+				fetched.Spec.Rules[0].CandidateSelectors[0].ExcludeScope = nil
+				gomega.Expect(k8sClient.Update(ctx, &fetched)).To(gomega.Succeed())
 			})
 		})
 	})

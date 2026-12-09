@@ -113,3 +113,31 @@ func NewWithinLocalQueueFilter(namespace string, queueName kueue.LocalQueueName)
 func (f *withinLocalQueueFilter) Matches(wl *workload.Info) bool {
 	return wl.Obj.Namespace == f.namespace && wl.Obj.Spec.QueueName == f.queueName
 }
+
+// excludeClusterQueueFilter matches the ClusterQueues that excluded does not match.
+type excludeClusterQueueFilter struct {
+	excluded ClusterQueueFilter
+}
+
+// NewExcludeClusterQueueFilter creates a ClusterQueueFilter that inverts excluded.
+func NewExcludeClusterQueueFilter(excluded ClusterQueueFilter) ClusterQueueFilter {
+	return &excludeClusterQueueFilter{excluded: excluded}
+}
+
+func (f *excludeClusterQueueFilter) Matches(cq *schdcache.ClusterQueueSnapshot) bool {
+	return !f.excluded.Matches(cq)
+}
+
+// excludeWorkloadFilter matches the workloads that excluded does not match.
+type excludeWorkloadFilter struct {
+	excluded WorkloadFilter
+}
+
+// NewExcludeWorkloadFilter creates a WorkloadFilter that inverts excluded.
+func NewExcludeWorkloadFilter(excluded WorkloadFilter) WorkloadFilter {
+	return &excludeWorkloadFilter{excluded: excluded}
+}
+
+func (f *excludeWorkloadFilter) Matches(wl *workload.Info) bool {
+	return !f.excluded.Matches(wl)
+}

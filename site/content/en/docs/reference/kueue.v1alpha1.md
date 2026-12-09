@@ -1032,7 +1032,8 @@ If not specified, no upper bound is enforced.</p>
 
 
 <p>PreemptionConfigPreemptionCandidateSelector defines the selection criteria for workloads that are candidates for preemption.
-All specified criteria within a candidate selector are combined using logical AND (a candidate workload must satisfy all set fields).</p>
+All specified criteria within a candidate selector are combined using logical AND (a candidate workload must satisfy all set fields).
+Cross-field constraints on excludeScope are enforced by the PreemptionConfig validating webhook.</p>
 
 
 <table class="table">
@@ -1045,6 +1046,19 @@ All specified criteria within a candidate selector are combined using logical AN
 </td>
 <td>
    <p>scope specifies the queue or cohort relation boundary of candidates to the preemptor workload.</p>
+</td>
+</tr>
+<tr><td><code>excludeScope</code><br/>
+<a href="#kueue-x-k8s-io-v1alpha1-PreemptionConfigPreemptionQueueScope"><code>PreemptionConfigPreemptionQueueScope</code></a>
+</td>
+<td>
+   <p>excludeScope excludes an inner queue or cohort boundary from candidates matched by scope.
+Scopes are ordered from narrowest to widest:
+WithinLocalQueue &lt; WithinClusterQueue &lt; WithinParentCohort &lt; WithinCohortTree &lt; AnyClusterQueue.
+excludeScope must be strictly narrower than scope and cannot be AnyClusterQueue.
+For example, scope: WithinCohortTree with excludeScope: WithinClusterQueue matches other
+ClusterQueues in the same cohort tree and skips the preemptor's own ClusterQueue.
+Excludes nothing if not set.</p>
 </td>
 </tr>
 <tr><td><code>clusterQueueSelector</code><br/>

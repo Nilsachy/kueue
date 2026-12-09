@@ -138,6 +138,109 @@ func TestNewCandidateFilters(t *testing.T) {
 			preemptor:   preemptor,
 			wantFilters: CandidateFilters{},
 		},
+		"excludeScope WithinLocalQueue instantiates excludeWorkloadFilter of withinLocalQueueFilter": {
+			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
+				Scope:        kueuealpha.WithinClusterQueue,
+				ExcludeScope: new(kueuealpha.WithinLocalQueue),
+			},
+			preemptor: preemptor,
+			wantFilters: CandidateFilters{
+				CQFilters: []ClusterQueueFilter{
+					&withinClusterQueueFilter{preemptorCQ: "cq1"},
+				},
+				WLFilters: []WorkloadFilter{
+					&excludeWorkloadFilter{
+						excluded: &withinLocalQueueFilter{namespace: "ns1", queueName: "lq1"},
+					},
+				},
+			},
+		},
+		"excludeScope WithinClusterQueue instantiates excludeClusterQueueFilter of withinClusterQueueFilter": {
+			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
+				Scope:        kueuealpha.WithinParentCohort,
+				ExcludeScope: new(kueuealpha.WithinClusterQueue),
+			},
+			preemptor: preemptor,
+			wantFilters: CandidateFilters{
+				CQFilters: []ClusterQueueFilter{
+					&withinParentCohortFilter{
+						preemptorCQ:     "cq1",
+						preemptorCohort: "subA1",
+						hasCohort:       true,
+					},
+					&excludeClusterQueueFilter{
+						excluded: &withinClusterQueueFilter{preemptorCQ: "cq1"},
+					},
+				},
+			},
+		},
+		"excludeScope WithinParentCohort instantiates excludeClusterQueueFilter of withinParentCohortFilter": {
+			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
+				Scope:        kueuealpha.WithinCohortTree,
+				ExcludeScope: new(kueuealpha.WithinParentCohort),
+			},
+			preemptor: preemptor,
+			wantFilters: CandidateFilters{
+				CQFilters: []ClusterQueueFilter{
+					&withinCohortTreeFilter{
+						preemptorCQ:         "cq1",
+						preemptorRootCohort: "rootA",
+						hasCohort:           true,
+					},
+					&excludeClusterQueueFilter{
+						excluded: &withinParentCohortFilter{
+							preemptorCQ:     "cq1",
+							preemptorCohort: "subA1",
+							hasCohort:       true,
+						},
+					},
+				},
+			},
+		},
+		"excludeScope WithinCohortTree instantiates excludeClusterQueueFilter of withinCohortTreeFilter": {
+			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
+				Scope:        kueuealpha.AnyClusterQueue,
+				ExcludeScope: new(kueuealpha.WithinCohortTree),
+			},
+			preemptor: preemptor,
+			wantFilters: CandidateFilters{
+				CQFilters: []ClusterQueueFilter{
+					&excludeClusterQueueFilter{
+						excluded: &withinCohortTreeFilter{
+							preemptorCQ:         "cq1",
+							preemptorRootCohort: "rootA",
+							hasCohort:           true,
+						},
+					},
+				},
+			},
+		},
+		"excludeScope AnyClusterQueue returns error": {
+			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
+				Scope:        kueuealpha.AnyClusterQueue,
+				ExcludeScope: new(kueuealpha.AnyClusterQueue),
+			},
+			preemptor: preemptor,
+			wantErrs: []*FilterBuildError{
+				{
+					Filter: FilterExcludeScope,
+					Reason: ReasonUnsupportedScope,
+				},
+			},
+		},
+		"unrecognized excludeScope returns error": {
+			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
+				Scope:        kueuealpha.AnyClusterQueue,
+				ExcludeScope: new(kueuealpha.PreemptionConfigPreemptionQueueScope("UnknownScope")),
+			},
+			preemptor: preemptor,
+			wantErrs: []*FilterBuildError{
+				{
+					Filter: FilterExcludeScope,
+					Reason: ReasonUnsupportedScope,
+				},
+			},
+		},
 		"unrecognized candidate scope returns error": {
 			selector: &kueuealpha.PreemptionConfigPreemptionCandidateSelector{
 				Scope: kueuealpha.PreemptionConfigPreemptionQueueScope("UnknownScope"),
@@ -563,6 +666,8 @@ func TestNewCandidateFilters(t *testing.T) {
 			withinParentCohortFilter{},
 			withinCohortTreeFilter{},
 			withinLocalQueueFilter{},
+			excludeClusterQueueFilter{},
+			excludeWorkloadFilter{},
 			workloadLabelFilter{},
 			clusterQueueLabelFilter{},
 			numericLabelFilter{},

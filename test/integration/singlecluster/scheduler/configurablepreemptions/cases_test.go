@@ -516,4 +516,234 @@ var _ = ginkgo.Describe("ConfigurablePreemptions", ginkgo.Label("feature:configu
 			})
 		})
 	})
+
+	ginkgo.When("WithinCohortTree preemption excludes the preemptor's ClusterQueue", func() {
+		var (
+			flavor  *kueue.ResourceFlavor
+			cqOwn   *kueue.ClusterQueue
+			cqOther *kueue.ClusterQueue
+			lqOwn   *kueue.LocalQueue
+			lqOther *kueue.LocalQueue
+			config  *kueuealpha.PreemptionConfig
+			wlOwn   *kueue.Workload
+			wlOther *kueue.Workload
+		)
+
+		ginkgo.BeforeEach(func() {
+			config = kueuetestalpha1.MakePreemptionConfig("exclude-own-cluster-queue").
+				Rule("preempt-other-cluster-queues",
+					kueuealpha.Always,
+					kueuetestalpha1.MakeCandidateSelector(kueuealpha.WithinCohortTree).
+						ExcludeScope(kueuealpha.WithinClusterQueue).
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, config)
+
+			flavor = utiltestingapi.MakeResourceFlavor("rf-exclude-cluster-queue").Obj()
+			behavioral.MustCreate(ctx, k8sClient, flavor)
+
+			cqOwn = utiltestingapi.MakeClusterQueue("cq-exclude-cluster-queue-own").
+				Cohort("exclude-cluster-queue").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).
+					Resource(corev1.ResourceCPU, "2").Obj()).
+				Annotation(kueuealpha.PreemptionConfigNameAnnotation, config.Name).
+				Obj()
+			cqOther = utiltestingapi.MakeClusterQueue("cq-exclude-cluster-queue-other").
+				Cohort("exclude-cluster-queue").
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).
+					Resource(corev1.ResourceCPU, "2").Obj()).
+				Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cqOwn, cqOther)
+
+			lqOwn = utiltestingapi.MakeLocalQueue("lq-own", ns.Name).ClusterQueue(cqOwn.Name).Obj()
+			lqOther = utiltestingapi.MakeLocalQueue("lq-other", ns.Name).ClusterQueue(cqOther.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lqOwn, lqOther)
+
+			wlOwn = utiltestingapi.MakeWorkload("own", ns.Name).
+				Queue(kueue.LocalQueueName(lqOwn.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlOwn)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cqOwn.Name, wlOwn)
+			wlOther = utiltestingapi.MakeWorkload("other", ns.Name).
+				Queue(kueue.LocalQueueName(lqOther.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlOther)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cqOther.Name, wlOther)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlOwn, wlOther)
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lqOwn, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lqOther, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqOwn, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqOther, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, config, true)
+		})
+
+		ginkgo.It("Should preempt the workload of the other ClusterQueue", func() {
+			wlPreemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
+				Queue(kueue.LocalQueueName(lqOwn.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlPreemptor)
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wlOther)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cqOwn.Name, wlPreemptor)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlPreemptor, wlOwn)
+			gomega.Expect(behavioral.FilterEvictedWorkloads(ctx, k8sClient, wlOwn)).To(gomega.BeEmpty())
+
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wlOther)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlOther)
+		})
+
+		ginkgo.It("Should keep pending a workload which needs to preempt in its own ClusterQueue", func() {
+			// Fits only if both admitted workloads are preempted.
+			wlPreemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
+				Queue(kueue.LocalQueueName(lqOwn.Name)).
+				Request(corev1.ResourceCPU, "4").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlPreemptor)
+			behavioral.ExpectPendingWorkloadsMetric(cqOwn, 0, 1)
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(behavioral.FilterEvictedWorkloads(ctx, k8sClient, wlOwn, wlOther)).To(gomega.BeEmpty())
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlPreemptor)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlOwn, wlOther)
+		})
+	})
+
+	ginkgo.When("WithinCohortTree preemption excludes the preemptor's parent Cohort", func() {
+		var (
+			flavor      *kueue.ResourceFlavor
+			cohortLeft  *kueue.Cohort
+			cohortRight *kueue.Cohort
+			cqOwn       *kueue.ClusterQueue
+			cqSibling   *kueue.ClusterQueue
+			cqOther     *kueue.ClusterQueue
+			lqOwn       *kueue.LocalQueue
+			lqSibling   *kueue.LocalQueue
+			lqOther     *kueue.LocalQueue
+			config      *kueuealpha.PreemptionConfig
+			wlOwn       *kueue.Workload
+			wlSibling   *kueue.Workload
+			wlOther     *kueue.Workload
+		)
+
+		ginkgo.BeforeEach(func() {
+			config = kueuetestalpha1.MakePreemptionConfig("exclude-own-parent-cohort").
+				Rule("preempt-other-cohorts",
+					kueuealpha.Always,
+					kueuetestalpha1.MakeCandidateSelector(kueuealpha.WithinCohortTree).
+						ExcludeScope(kueuealpha.WithinParentCohort).
+						Obj(),
+				).
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, config)
+
+			flavor = utiltestingapi.MakeResourceFlavor("rf-exclude-parent-cohort").Obj()
+			behavioral.MustCreate(ctx, k8sClient, flavor)
+
+			// Cohort tree:
+			//           exclude-parent-cohort-root
+			//            /                      \
+			//  exclude-parent-cohort-left   exclude-parent-cohort-right
+			//      /           \                     |
+			//   cqOwn       cqSibling             cqOther
+			cohortLeft = utiltestingapi.MakeCohort("exclude-parent-cohort-left").Parent("exclude-parent-cohort-root").Obj()
+			behavioral.MustCreate(ctx, k8sClient, cohortLeft)
+			cohortRight = utiltestingapi.MakeCohort("exclude-parent-cohort-right").Parent("exclude-parent-cohort-root").Obj()
+			behavioral.MustCreate(ctx, k8sClient, cohortRight)
+
+			cqOwn = utiltestingapi.MakeClusterQueue("cq-exclude-parent-cohort-own").
+				Cohort(kueue.CohortReference(cohortLeft.Name)).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).
+					Resource(corev1.ResourceCPU, "2").Obj()).
+				Annotation(kueuealpha.PreemptionConfigNameAnnotation, config.Name).
+				Obj()
+			cqSibling = utiltestingapi.MakeClusterQueue("cq-exclude-parent-cohort-sibling").
+				Cohort(kueue.CohortReference(cohortLeft.Name)).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).
+					Resource(corev1.ResourceCPU, "2").Obj()).
+				Obj()
+			cqOther = utiltestingapi.MakeClusterQueue("cq-exclude-parent-cohort-other").
+				Cohort(kueue.CohortReference(cohortRight.Name)).
+				ResourceGroup(*utiltestingapi.MakeFlavorQuotas(flavor.Name).
+					Resource(corev1.ResourceCPU, "2").Obj()).
+				Obj()
+			behavioral.CreateClusterQueuesAndWaitForActive(ctx, k8sClient, cqOwn, cqSibling, cqOther)
+
+			lqOwn = utiltestingapi.MakeLocalQueue("lq-own", ns.Name).ClusterQueue(cqOwn.Name).Obj()
+			lqSibling = utiltestingapi.MakeLocalQueue("lq-sibling", ns.Name).ClusterQueue(cqSibling.Name).Obj()
+			lqOther = utiltestingapi.MakeLocalQueue("lq-other", ns.Name).ClusterQueue(cqOther.Name).Obj()
+			behavioral.CreateLocalQueuesAndWaitForActive(ctx, k8sClient, lqOwn, lqSibling, lqOther)
+
+			wlOwn = utiltestingapi.MakeWorkload("own", ns.Name).
+				Queue(kueue.LocalQueueName(lqOwn.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlOwn)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cqOwn.Name, wlOwn)
+			wlSibling = utiltestingapi.MakeWorkload("sibling", ns.Name).
+				Queue(kueue.LocalQueueName(lqSibling.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlSibling)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cqSibling.Name, wlSibling)
+			wlOther = utiltestingapi.MakeWorkload("other", ns.Name).
+				Queue(kueue.LocalQueueName(lqOther.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlOther)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cqOther.Name, wlOther)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlOwn, wlSibling, wlOther)
+		})
+
+		ginkgo.AfterEach(func() {
+			gomega.Expect(behavioral.DeleteWorkloadsInNamespace(ctx, k8sClient, ns)).Should(gomega.Succeed())
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lqOwn, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lqSibling, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, lqOther, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqOwn, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqSibling, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cqOther, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohortLeft, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, cohortRight, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, flavor, true)
+			behavioral.ExpectObjectToBeDeleted(ctx, k8sClient, config, true)
+		})
+
+		ginkgo.It("Should preempt the workload outside of the parent Cohort", func() {
+			wlPreemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
+				Queue(kueue.LocalQueueName(lqOwn.Name)).
+				Request(corev1.ResourceCPU, "2").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlPreemptor)
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wlOther)
+			behavioral.ExpectWorkloadsToHaveQuotaReservation(ctx, k8sClient, cqOwn.Name, wlPreemptor)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlPreemptor, wlOwn, wlSibling)
+			gomega.Expect(behavioral.FilterEvictedWorkloads(ctx, k8sClient, wlOwn, wlSibling)).To(gomega.BeEmpty())
+
+			behavioral.FinishEvictionForWorkloads(ctx, k8sClient, wlOther)
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlOther)
+		})
+
+		ginkgo.It("Should keep pending a workload which needs to preempt in its parent Cohort", func() {
+			// Fits only if two admitted workloads are preempted, but only one is outside the parent Cohort.
+			wlPreemptor := utiltestingapi.MakeWorkload("preemptor", ns.Name).
+				Queue(kueue.LocalQueueName(lqOwn.Name)).
+				Request(corev1.ResourceCPU, "4").
+				Obj()
+			behavioral.MustCreate(ctx, k8sClient, wlPreemptor)
+			behavioral.ExpectPendingWorkloadsMetric(cqOwn, 0, 1)
+			gomega.Consistently(func(g gomega.Gomega) {
+				g.Expect(behavioral.FilterEvictedWorkloads(ctx, k8sClient, wlOwn, wlSibling, wlOther)).To(gomega.BeEmpty())
+			}, behavioral.ConsistentDuration, behavioral.ShortInterval).Should(gomega.Succeed())
+			behavioral.ExpectWorkloadsToBePending(ctx, k8sClient, wlPreemptor)
+			behavioral.ExpectWorkloadsToBeAdmitted(ctx, k8sClient, wlOwn, wlSibling, wlOther)
+		})
+	})
 })
